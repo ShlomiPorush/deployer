@@ -3,6 +3,9 @@
   set -euo pipefail
 
   readonly KEY=/etc/deploy-release/source/deploy-key
+  readonly RECORD=/etc/deploy-release/source/repository
+  readonly RUNNER_RECORD=/home/deploy-runner/actions-runner/.runner
+  readonly APP_CLIENT_ID=Iv23li0yEfGxpv8kSkri
 
   die() {
     printf '\nbootstrap.sh: %s\n' "$1" >&2
@@ -20,22 +23,77 @@
       +refs/heads/main:refs/heads/main
   }
 
-  show_key() {
-    local public
-    public=$(ssh-keygen -y -f "$KEY") || die "$KEY is not a private key. Copy server/install.sh from main of \
+  json_field() { printf '%s' "$1" | jq -r "($2) // empty" 2>/dev/null || true; }
+
+  github_form() { curl -q -sS --max-time 30 -H 'Accept: application/json' --data-binary @- "$1"; }
+
+  sign_in() {
+    local answer device_code user_code uri interval error
+    answer=$(printf 'client_id=%s&scope=offline_access' "$APP_CLIENT_ID" | github_form https://github.com/login/device/code) ||
+      die "could not reach github.com to sign in"
+    device_code=$(json_field "$answer" .device_code)
+    user_code=$(json_field "$answer" .user_code)
+    uri=$(json_field "$answer" .verification_uri)
+    interval=$(json_field "$answer" .interval)
+    [[ -n $device_code && -n $user_code && -n $uri && $interval =~ ^[0-9]{1,3}$ ]] ||
+      die "GitHub did not start a sign-in: $(json_field "$answer" '.error_description // .error // "no answer"')"
+    printf '\nOpen %s and enter the code %s\nto let this setup add the host'"'"'s deploy key to %s and register its runner.\nIt waits until you do.\n' \
+      "$uri" "$user_code" "$repository"
+    while :; do
+      sleep "$interval"
+      answer=$(printf 'client_id=%s&device_code=%s&grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Adevice_code' \
+        "$APP_CLIENT_ID" "$device_code" | github_form https://github.com/login/oauth/access_token) ||
+        die "could not reach github.com to sign in"
+      token=$(json_field "$answer" .access_token)
+      [[ -z $token ]] || break
+      error=$(json_field "$answer" .error)
+      case $error in
+      authorization_pending) ;;
+      slow_down) interval=$((interval + 5)) ;;
+      expired_token) die "the code expired before it was entered: paste the command again" ;;
+      access_denied) die "the sign-in was denied: paste the command again to sign in" ;;
+      *) die "GitHub refused the sign-in: $(json_field "$answer" '.error_description // .error // "no answer"')" ;;
+      esac
+    done
+  }
+
+  add_key() {
+    local public body response status
+    public=$(ssh-keygen -y -P '' -f "$KEY") || die "$KEY is not a private key. Copy server/install.sh from main of \
 $repository to this host and run sudo bash install.sh --new-deploy-key"
-    printf '\nAdd this deploy key, without write access, at https://github.com/%s/settings/keys/new\n%s\n' \
-      "$repository" "$public"
-    read -rp 'Press Enter once the key is added: ' _ </dev/tty || die "add the key, then paste the command again"
+    sign_in
+    body=$(jq -nc --arg title "$(hostname)" --arg key "$public" '{title: $title, key: $key, read_only: true}')
+    response=$(printf 'Authorization: Bearer %s\n' "$token" | curl -q -sS --max-time 30 -X POST -H @- \
+      -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' -w '\n%{http_code}' \
+      --data-binary "$body" "https://api.github.com/repos/$repository/keys") || die "could not reach api.github.com"
+    status=${response##*$'\n'}
+    if [[ $status == 201 ]]; then
+      key_answer="added this host's deploy key, without write access"
+    else
+      key_answer="GitHub did not add the deploy key ($status): $(json_field "${response%$'\n'*}" \
+        '[.message] + [.errors[]?.message // empty] | join(": ")')"
+    fi
+    printf '\n%s\n' "$key_answer"
   }
 
   [[ $EUID == 0 ]] || die "run it with sudo"
-  (($# <= 2)) || die "usage: ... | sudo bash -s -- OWNER/NAME [MODE]"
-  for tool in git ssh ssh-keygen; do
-    command -v "$tool" >/dev/null || die "$tool is missing: apt install git openssh-client, or dnf install git openssh-clients"
+  (($# <= 3)) || die "usage: ... | sudo bash -s -- OWNER/NAME [--host NAME | MODE]"
+  for tool in git ssh ssh-keygen curl jq; do
+    command -v "$tool" >/dev/null ||
+      die "$tool is missing: apt install git openssh-client curl jq, or dnf install git openssh-clients curl jq"
   done
   repository=${1:-}
   mode=${2:-}
+  host=""
+  if [[ $mode == --host ]]; then
+    (($# == 3)) || die "usage: ... | sudo bash -s -- OWNER/NAME [--host NAME | MODE]"
+    host=$3
+    mode=""
+    [[ $host =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] ||
+      die "a host name is up to 32 lowercase letters, digits and -, and starts with a letter or digit"
+  else
+    (($# <= 2)) || die "usage: ... | sudo bash -s -- OWNER/NAME [--host NAME | MODE]"
+  fi
   if [[ -z $repository ]]; then
     read -rp 'Deploy repository, as OWNER/NAME: ' repository </dev/tty || die "name the deploy repository as OWNER/NAME"
   fi
@@ -44,6 +102,12 @@ $repository to this host and run sudo bash install.sh --new-deploy-key"
     [[ ! -L $directory && (-d $directory || ! -e $directory) ]] ||
       die "$directory is not a directory: remove it and paste the command again"
   done
+  recorded=""
+  [[ ! -f $RECORD || -L $RECORD ]] || recorded=$(<"$RECORD")
+  if [[ -e $RUNNER_RECORD && -n $recorded && $recorded != "$repository" ]]; then
+    die "this host's runner is registered with $recorded, not $repository: paste the command with $recorded. To move \
+the host, paste it with $recorded and uninstall first."
+  fi
   [[ -z $mode || -e $KEY || -L $KEY ]] || die "this host has no deploy key: paste the command without $mode first"
   umask 077
   mkdir -p "${KEY%/*}"
@@ -55,24 +119,29 @@ $repository to this host and run sudo bash install.sh --new-deploy-key"
     'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=' \
     >"$work/known_hosts"
   git_with_key init --quiet --bare "$work/main.git"
+  new_key=0
   if [[ ! -e $KEY && ! -L $KEY ]]; then
     ssh-keygen -q -t ed25519 -N '' -C "deploy-release@$HOSTNAME" -f "$work/deploy-key" </dev/null
     if ln -T "$work/deploy-key" "$KEY"; then
       rm -f "$KEY.pub"
+      new_key=1
     fi
-    show_key
   fi
-  until fetch_main; do
+  token=""
+  if ((new_key)) || ! fetch_main; then
     [[ -z $mode ]] || die "the deploy key cannot read main of $repository. If the key is lost or was removed, copy \
 server/install.sh from main of $repository to this host and run sudo bash install.sh --new-deploy-key"
-    printf '\nThe key cannot read main of %s yet. If it is added, check the repository name and that this host reaches github.com over SSH.\n' "$repository"
-    show_key
-  done
+    add_key
+    fetch_main || die "the deploy key cannot read main of $repository. GitHub's answer to adding it: $key_answer. \
+This host must reach github.com over SSH on port 22."
+  fi
   git_with_key -C "$work/main.git" cat-file blob refs/heads/main:server/install.sh >"$work/install.sh" ||
     die "main of $repository has no server/install.sh"
   if [[ -n $mode ]]; then
     bash "$work/install.sh" "$mode" </dev/tty
+  elif [[ -n $host ]]; then
+    DEPLOY_SIGN_IN_TOKEN=$token bash "$work/install.sh" --repository "$repository" --host "$host" </dev/tty
   else
-    bash "$work/install.sh" --repository "$repository" </dev/tty
+    DEPLOY_SIGN_IN_TOKEN=$token bash "$work/install.sh" --repository "$repository" </dev/tty
   fi
 }
