@@ -7,7 +7,8 @@
   readonly RUNNER_RECORD=/home/deploy-runner/actions-runner/.runner
   readonly APP_CLIENT_ID=Iv23li0yEfGxpv8kSkri
   readonly COMMAND="sudo bash -c \"\$(curl -fsSL <URL of bootstrap.sh>)\" bootstrap"
-  readonly USAGE="usage: $COMMAND OWNER/NAME [--host NAME | MODE]"
+  readonly USAGE="usage: $COMMAND OWNER/NAME [--host NAME | MODE], or $COMMAND MODE"
+  readonly OWNER_NAME='^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$'
 
   die() {
     printf '\nbootstrap.sh: %s\n' "$1" >&2
@@ -100,6 +101,15 @@ $repository to this host and run sudo bash install.sh --new-deploy-key"
   repository=${1:-}
   mode=${2:-}
   host=""
+  from_record=0
+  case $repository in
+  uninstall | --upgrade | --new-deploy-key | --runner-dependencies)
+    (($# == 1)) || die "$USAGE"
+    mode=$repository
+    repository=""
+    from_record=1
+    ;;
+  esac
   if [[ $mode == --host ]]; then
     (($# == 3)) || die "$USAGE"
     host=$3
@@ -109,16 +119,24 @@ $repository to this host and run sudo bash install.sh --new-deploy-key"
   else
     (($# <= 2)) || die "$USAGE"
   fi
-  if [[ -z $repository ]]; then
-    read -rp 'Deploy repository, as OWNER/NAME: ' repository </dev/tty || die "name the deploy repository as OWNER/NAME"
+  if ((! from_record)); then
+    if [[ -z $repository ]]; then
+      read -rp 'Deploy repository, as OWNER/NAME: ' repository </dev/tty || die "name the deploy repository as OWNER/NAME"
+    fi
+    [[ $repository =~ $OWNER_NAME ]] || die "$repository is not a GitHub repository as OWNER/NAME"
   fi
-  [[ $repository =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || die "$repository is not a GitHub repository as OWNER/NAME"
   for directory in /etc/deploy-release "${KEY%/*}"; do
     [[ ! -L $directory && (-d $directory || ! -e $directory) ]] ||
       die "$directory is not a directory: remove it and paste the command again"
   done
   recorded=""
   [[ ! -f $RECORD || -L $RECORD ]] || recorded=$(<"$RECORD")
+  if ((from_record)); then
+    [[ $recorded =~ $OWNER_NAME ]] ||
+      die "this host records no deploy repository: paste the command as $COMMAND OWNER/NAME $mode"
+    repository=$recorded
+    printf 'the deploy repository this host records: %s\n' "$repository"
+  fi
   if [[ -e $RUNNER_RECORD && -n $recorded && $recorded != "$repository" ]]; then
     die "this host's runner is registered with $recorded, not $repository: paste the command with $recorded. To move \
 the host, paste it with $recorded and uninstall first."

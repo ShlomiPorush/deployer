@@ -29,8 +29,20 @@ The sign-in stays in memory only and expires within 8 hours. The host needs `git
 The script holds no repository name and runs nothing that does not come from that `main` branch. A cut-off download
 runs nothing.
 
-To run one of the setup's maintenance options, put it after the repository, for example
-`... bootstrap OWNER/NAME --new-deploy-key`, or `... bootstrap OWNER/NAME uninstall` to remove the host.
+## Remove a host
+
+On the host, run:
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ShlomiPorush/deployer/main/bootstrap.sh)" bootstrap uninstall
+```
+
+It reads the deploy repository from the host, so it needs no `OWNER/NAME`. It asks for the same GitHub sign-in, then
+removes the host's runner, deploy key and settings and its records in the repository. It keeps the projects file, the stacks,
+every container, Compose file and volume, and Docker.
+
+The setup's maintenance options run the same way, for example `... bootstrap --new-deploy-key`. On a host that
+records no repository, put `OWNER/NAME` before the option.
 
 ## Trust
 
