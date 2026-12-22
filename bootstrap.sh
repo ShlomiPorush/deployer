@@ -6,6 +6,8 @@
   readonly RECORD=/etc/deploy-release/source/repository
   readonly RUNNER_RECORD=/home/deploy-runner/actions-runner/.runner
   readonly APP_CLIENT_ID=Iv23li0yEfGxpv8kSkri
+  readonly COMMAND="sudo bash -c \"\$(curl -fsSL <URL of bootstrap.sh>)\" bootstrap"
+  readonly USAGE="usage: $COMMAND OWNER/NAME [--host NAME | MODE]"
 
   die() {
     printf '\nbootstrap.sh: %s\n' "$1" >&2
@@ -25,6 +27,17 @@
 
   json_field() { printf '%s' "$1" | jq -r "($2) // empty" 2>/dev/null || true; }
 
+  show_device_code() {
+    local link=$1
+    [[ $1 == https://github.com/login/device && $2 =~ ^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$ ]] ||
+      die "GitHub did not start a sign-in: its answer names another page or an unexpected code"
+    if [[ -t 1 ]]; then
+      printf '\e]52;c;%s\a' "$(printf '%s' "$2" | base64)"
+      link=$(printf '\e]8;;%s\a%s\e]8;;\a' "$1" "$1")
+    fi
+    printf '\nOpen %s and enter the code %s\nYour terminal may have copied the code already.\n' "$link" "$2"
+  }
+
   github_form() { curl -q -sS --max-time 30 -H 'Accept: application/json' --data-binary @- "$1"; }
 
   sign_in() {
@@ -37,8 +50,9 @@
     interval=$(json_field "$answer" .interval)
     [[ -n $device_code && -n $user_code && -n $uri && $interval =~ ^[0-9]{1,3}$ ]] ||
       die "GitHub did not start a sign-in: $(json_field "$answer" '.error_description // .error // "no answer"')"
-    printf '\nOpen %s and enter the code %s\nto let this setup add the host'"'"'s deploy key to %s and register its runner.\nIt waits until you do.\n' \
-      "$uri" "$user_code" "$repository"
+    show_device_code "$uri" "$user_code"
+    printf 'This lets the setup add the host'"'"'s deploy key to %s and register its runner. It waits until you do.\n' \
+      "$repository"
     while :; do
       sleep "$interval"
       answer=$(printf 'client_id=%s&device_code=%s&grant_type=urn%%3Aietf%%3Aparams%%3Aoauth%%3Agrant-type%%3Adevice_code' \
@@ -76,8 +90,9 @@ $repository to this host and run sudo bash install.sh --new-deploy-key"
     printf '\n%s\n' "$key_answer"
   }
 
+  [[ -t 0 ]] || die "paste the command as README.md shows it, so the setup can ask you questions: $COMMAND OWNER/NAME"
   [[ $EUID == 0 ]] || die "run it with sudo"
-  (($# <= 3)) || die "usage: ... | sudo bash -s -- OWNER/NAME [--host NAME | MODE]"
+  (($# <= 3)) || die "$USAGE"
   for tool in git ssh ssh-keygen curl jq; do
     command -v "$tool" >/dev/null ||
       die "$tool is missing: apt install git openssh-client curl jq, or dnf install git openssh-clients curl jq"
@@ -86,13 +101,13 @@ $repository to this host and run sudo bash install.sh --new-deploy-key"
   mode=${2:-}
   host=""
   if [[ $mode == --host ]]; then
-    (($# == 3)) || die "usage: ... | sudo bash -s -- OWNER/NAME [--host NAME | MODE]"
+    (($# == 3)) || die "$USAGE"
     host=$3
     mode=""
     [[ $host =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] ||
       die "a host name is up to 32 lowercase letters, digits and -, and starts with a letter or digit"
   else
-    (($# <= 2)) || die "usage: ... | sudo bash -s -- OWNER/NAME [--host NAME | MODE]"
+    (($# <= 2)) || die "$USAGE"
   fi
   if [[ -z $repository ]]; then
     read -rp 'Deploy repository, as OWNER/NAME: ' repository </dev/tty || die "name the deploy repository as OWNER/NAME"
